@@ -95,7 +95,7 @@ The product experience includes a public marketing site, account flows, onboardi
 ### Installation
 
 ```sh
-pnpm install
+npm install
 ```
 
 Create a local environment file:
@@ -109,7 +109,7 @@ If an example file is not present, create `.env.local` and add the Supabase vari
 Start the development server:
 
 ```sh
-pnpm dev
+npm dev
 ```
 
 Open `http://localhost:3000`.

@@ -29,6 +29,12 @@ const REPORT_NAMES = [
   'Environmental statistics',
   'Comparative performance',
   'Calculation eligibility',
+  'Flock risk screening',
+  'Growth forecast',
+  'Feed and water planning',
+  'Batch profitability',
+  'Statistical screening',
+  'IoT reliability',
 
 ]
 
@@ -71,7 +77,17 @@ const MAX_ROWS = 100000
 const PREVIEW_ROWS = 200
 
 const REPORT_STYLES = `
-.bw-reports .report-layout {grid-template-columns: 190px minmax(0,1fr); align-items:start;}
+.bw-reports .bw-report-nav {display:block; padding:12px; border:1px solid #dce5dd; border-radius:14px; background:#fff;}
+.bw-reports .bw-nav-label {display:block; color:#64776b; font-size:10px; text-transform:uppercase; letter-spacing:.12em; font-weight:700; padding:14px 8px 6px;}
+.bw-reports .bw-report-nav button {width:100%; text-align:left; display:flex; justify-content:space-between; gap:8px; padding:9px 8px; border-radius:7px; font-size:12px;}
+.bw-reports .bw-report-nav button.selected {background:#dceee3;color:#164b33;font-weight:700;}
+.bw-reports .bw-plan-controls {display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px;padding:16px;margin:12px 0;background:#f4f8f4;border:1px solid #dce5dd;border-radius:12px;}
+.bw-reports .bw-plan-controls label {display:flex;flex-direction:column;gap:6px;font-size:12px;font-weight:600;color:#285b46;}
+.bw-reports .bw-plan-controls input,.bw-reports .bw-plan-controls select {width:100%;min-width:0;padding:9px;border:1px solid #ccd9cf;border-radius:7px;background:white;color:#173d30;}
+.bw-reports .report-brand {background:linear-gradient(110deg,#e8f2e9,#f7faf5);border-radius:12px;padding:16px!important;}
+.bw-reports .bw-report-section h3 {border-left:3px solid #438362;padding-left:10px!important;}
+
+.bw-reports .report-layout {grid-template-columns: 225px minmax(0,1fr); align-items:start;}
 .bw-reports .report-preview {min-width:0; overflow:hidden;}
 .bw-reports .bw-report-actions {display:flex; flex-wrap:wrap; gap:8px; justify-content:flex-end;}
 .bw-reports .bw-report-actions button {display:inline-flex; align-items:center; gap:6px; padding:8px 12px; border:1px solid #dce5dd; border-radius:8px; background:#fff; color:#285b46; font-weight:600;}
@@ -236,10 +252,36 @@ function buildTrend(rows, dateKey, valueKey) {
     .map(day => ({ day, value: sum(rows.filter(r => r[dateKey] === day), valueKey) }))
 }
 
+
+// Report-only calculations. No writes, schema changes or external services.
+function regression(points) {
+  if(points.length<3) return null
+  const x0=Date.parse(points[0].day), xs=points.map(p=>(Date.parse(p.day)-x0)/86400000), ys=points.map(p=>p.value)
+  const mean=a=>a.reduce((t,v)=>t+v,0)/a.length
+  const x=mean(xs), y=mean(ys), xx=xs.reduce((t,v)=>t+(v-x)**2,0), yy=ys.reduce((t,v)=>t+(v-y)**2,0)
+  if(!xx||!yy) return null
+  const slope=xs.reduce((t,v,i)=>t+(v-x)*(ys[i]-y),0)/xx, intercept=y-slope*x
+  return {slope,r2:Math.max(0,1-ys.reduce((t,v,i)=>t+(v-intercept-slope*xs[i])**2,0)/yy), fitted:intercept+slope*xs.at(-1)}
+}
+function zscore(history,value) {
+  if(history.length<5 || !Number.isFinite(value)) return null
+  const mean=history.reduce((a,b)=>a+b,0)/history.length
+  const sd=Math.sqrt(history.reduce((a,b)=>a+(b-mean)**2,0)/(history.length-1))
+  return sd>0?(value-mean)/sd:null
+}
+const PLAN_FEED={layer:[11,17,25,32,37,42,46,50,54,58,61,64,67,70,73,76,80,87,90,95],pellet:[23,54,80,127,135],mash:[20,42.9,81.4,125.7,160,174.2],dual:[15,29,47,78,104,122,144,150,162,178]}
+const PLAN_REF={layer:'Table 26',pellet:'Table 32',mash:'Table 33',dual:'Table 34'}
+function profitPlan(input) {
+  const values=['sold','price','chicks','feed','other'].map(k=>num(input[k]))
+  if(values.some(v=>v===null||v<0)||!Number.isInteger(values[0])) return null
+  const [sold,price,chicks,feed,other]=values, cost=chicks+feed+other,revenue=sold*price
+  return {cost,revenue,profit:revenue-cost,breakEven:ratio(cost,sold),roi:ratio(revenue-cost,cost,100)}
+}
+
 function buildSections({ report, loaded, filters }) {
   if (!loaded) return []
   const { data: d, errors } = loaded
-  const { flock, house, pen, source, sim, start, end } = filters
+  const { flock, house, pen, source, sim, start, end, target, programme, waterRatio, finance } = filters
 
   const list = k => d[k] || []
   const lookup = (k, x, field = 'name') => list(k).find(r => r.id === x)?.[field] || '—'
@@ -586,6 +628,59 @@ function buildSections({ report, loaded, filters }) {
   psection('Environmental statistics',['Device','Readings','Min °C','Mean °C','Max °C','Min RH %','Mean RH %','Max RH %'],devices.map(dev=>{const rs=readings.filter(r=>r.device_id===dev.id);const stats=k=>{const xs=rs.map(r=>num(r[k])).filter(x=>x!==null);return xs.length?[xs.reduce((a,b)=>Math.min(a,b)),xs.reduce((a,b)=>a+b,0)/xs.length,xs.reduce((a,b)=>Math.max(a,b))]:[null,null,null]};return [dev.name,rs.length,...stats('temperature'),...stats('humidity')]}),`${sim?'Simulated':'Physical'} readings only. Sample means are not time-weighted. Age-specific excursions require validated exposure and thresholds.`)
   psection('Comparative performance',['Flock','Category','Estimated FCR','ADG g/day','Eggs per 100 observed bird-days','Water/feed L/kg'],perf.map(p=>[p.f.name,p.b?.category,p.broiler?p.fcr:null,p.adg,p.layer?p.observedRate:null,ratio(p.totalWater,p.totalFeed)]),'Compare only like categories, ages, measurement intervals and coverage. No automatic ranking.')
   psection('Calculation eligibility',['Flock','FCR eligibility','Consumption coverage','Egg coverage','Notes'],perf.map(p=>[p.f.name,p.broiler?(p.fcr===null?'Unavailable':'Estimated'):'Not applicable',p.fullCons?'Complete under closed-flock assumptions':'Not established',p.eggCoverage?'Complete under closed-flock assumptions':'Not established',p.reasons.join('; ')||'Check measurement timing and sample representativeness']),'A dash means unavailable, not zero. No values are invented. Source errors disable export as before.')
+
+  const statistical=[]
+  for(const p of perf) {
+    if(!p.closed || errors[source]) continue
+    const rs=cons.filter(r=>r.flock_id===p.f.id)
+    for(const pid of new Set(rs.map(r=>r.pen_id))) {
+      const records=rs.filter(r=>r.pen_id===pid).sort((a,b)=>a.record_date.localeCompare(b.record_date))
+      if(records.length<6 || !unique(records,r=>r.record_date)) continue
+      const tail=records.slice(-8)
+      if(!tail.every((r,i)=>!i||daysBetween(tail[i-1].record_date,r.record_date)===1)) continue
+      if(source==='ledger' && !tail.every(r=>num(r.observation_hours)===24 && num(r.population_observed)===num(placements.find(x=>x.flock_id===p.f.id&&x.pen_id===pid)?.bird_count))) continue
+      for(const [key,label] of [['feed_consumed_kg','Feed kg'],['water_consumed_l','Water L']]) {
+        const xs=tail.map(r=>num(r[key])); if(xs.some(v=>v===null||v<0)) continue
+        const history=xs.slice(0,-1), latest=xs.at(-1), z=zscore(history,latest)
+        statistical.push({id:p.f.id,row:[p.f.name,pn(pid),tail.at(-1).record_date,label,history.length,latest,z,z===null?'No variation in baseline':Math.abs(z)>=2?'Review':'Within screening band']})
+      }
+    }
+  }
+  psection('Statistical screening',['Flock','Pen','Date','Metric','Baseline days','Latest','Z-score','Screening'],statistical.map(x=>x.row),'Latest observation versus 5–7 preceding consecutive days, sample standard deviation. |Z| ≥ 2 is an exploratory BroodWatch rule, not a validated disease threshold. Closed flock and comparable daily observations required.')
+  const riskRows=perf.map(p=>{
+    const checks=statistical.filter(x=>x.id===p.f.id), signal=label=>{const a=checks.filter(x=>x.row[3]===label&&x.row[6]!==null);return a.length?a.some(x=>Math.abs(x.row[6])>=2):null}
+    const death= p.deadCount>0?true:p.closed&&p.deadCount===0?false:null
+    const latest=weights.filter(r=>r.flock_id===p.f.id).sort((a,b)=>b.weighed_on.localeCompare(a.weighed_on))[0]
+    const dev=num(latest?.weight_assessment?.deviation_pct)
+    const growth=errors.weights||dev===null?null:dev < -10
+    const flags=[[signal('Feed kg'),25],[signal('Water L'),25],[death,20],[growth,10],[null,20]]
+    const covered=flags.reduce((t,[v,w])=>t+(v===null?0:w),0), points=flags.reduce((t,[v,w])=>t+(v===true?w:0),0)
+    const score=covered?Math.round(points/covered*100):null
+    return [p.f.name,score,covered+'%',flags[0][0]===null?'Unknown':flags[0][0]?'Review':'No flag',flags[1][0]===null?'Unknown':flags[1][0]?'Review':'No flag',death===null?'Unknown':death?'Recorded deaths':'No flag',growth===null?'Unknown':growth?'Below target':'No flag','Unknown',covered<60?'Insufficient coverage':score>=50?'Priority review':score>0?'Review':'No flags in assessed factors']
+  })
+  psection('Flock risk screening',['Flock','Screening score /100','Evidence coverage','Feed','Water','Mortality','Growth','Environment','Action'],riskRows,'Experimental weighted screening: feed 25, water 25, mortality 20, growth 10, environment 20. Score normalised over known factors only; coverage shown separately. Environment withheld because historical flock exposure is not established. Not a probability of disease or mortality. Inspect birds and consult a veterinarian for illness or unusual deaths.')
+  const forecastRows=perf.map(p=>{
+    const rs=weights.filter(r=>r.flock_id===p.f.id), dates=[...new Set(rs.map(r=>r.weighed_on))].sort()
+    const points=dates.map(day=>{const a=rs.filter(r=>r.weighed_on===day);const r=a[0];return {day,value:a.length===1&&num(r.sample_size)>0&&num(r.sample_size)<=p.n&&(!r.pen_id||placements.filter(x=>x.flock_id===p.f.id&&num(x.bird_count)>0).length===1&&placements.some(x=>x.flock_id===p.f.id&&x.pen_id===r.pen_id&&num(x.bird_count)>0))?ratio(num(r.net_weight_kg),num(r.sample_size)):null}})
+    const fit=p.broiler&&p.closed&&!errors.weights&&points.every(x=>x.value>0)?regression(points):null
+    const last=points.at(-1), t=num(target), horizon=fit&&fit.slope>0&&fit.r2>=0.7&&t>0?Math.max(0,Math.ceil((t-fit.fitted)/fit.slope)):null
+    return [p.f.name,points.length,last?.day,last?.value,fit?fit.slope*1000:null,fit?.r2,t,horizon!==null&&horizon<=14?horizon:null,horizon!==null&&horizon<=14?shift(last.day,horizon):null,horizon!==null&&horizon<=14?'Short-term estimate':'Unavailable / beyond 14-day horizon']
+  })
+  psection('Growth forecast',['Flock','Dates','Last weighing','Latest kg','Trend g/day','R²','Target kg','Days from last weighing','Projected date','Status'],forecastRows,'Ordinary least squares on at least three comparable dated weights in a closed meat flock. Positive slope, R² ≥ 0.70 and maximum 14-day projection required. Target is user-entered, not a market guarantee. R² is fit quality, not forecast accuracy.')
+  const planRows=perf.map(p=>{
+    const b=p.b, age=b?.hatch_date?daysBetween(b.hatch_date,today()):null, week=age!==null&&age>=0?Math.floor(age/7)+1:null
+    const compatible=flock===p.f.id&&(p.layer?programme==='layer':p.broiler&&['pellet','mash','dual'].includes(programme))
+    const schedule=!errors.batches&&!errors.flocks&&compatible&&whole&&!p.f.archived_at&&p.n>0?PLAN_FEED[programme]:null
+    const dailyTarget=week&&schedule?schedule[week-1]:null
+    const dailyKg=dailyTarget!=null?dailyTarget*p.n/1000:null
+    const weekKg=schedule&&week&&Array.from({length:7},(_,i)=>schedule[Math.floor((age+i)/7)]).every(v=>v!=null)?Array.from({length:7},(_,i)=>schedule[Math.floor((age+i)/7)]).reduce((a,b)=>a+b,0)*p.n/1000:null
+    return [p.f.name,p.n,week,schedule?PLAN_REF[programme]:null,dailyTarget,dailyKg,weekKg,dailyKg!==null&&num(waterRatio)>0?dailyKg*num(waterRatio):null]
+  })
+  psection('Feed and water planning',['Flock','Current birds','Age week today','Reference','g/bird/day','Feed kg today','Next 7 days kg','Scenario water L/day'],planRows,'Current-date planning, independent of report period. Select one flock and confirm programme manually; schedules from existing MAAIF recommendations (2019, Tables 26, 32–34). No extrapolation beyond schedule. Assumes constant current population. Water uses user-entered L/kg ratio, not a MAAIF water target. Whole flock only.')
+  const fp=profitPlan(finance||{})
+  psection('Batch profitability',['Scenario','Birds sold','Price UGX','Chicks UGX','Feed UGX','Other UGX'],fp?[['Manual scenario',num(finance.sold),num(finance.price),num(finance.chicks),num(finance.feed),num(finance.other)]]:[],'Manual planning scenario only; not stored financial transactions. Includes only entered costs. Independent of farm/date filters.',fp?[m('Revenue UGX',fp.revenue),m('Costs UGX',fp.cost),m('Profit UGX',fp.profit),m('Break-even UGX/bird',fp.breakEven),m('ROI %',fp.roi)]:[])
+  psection('IoT reliability',['Device','Readings in period','Last in period (UTC)','Gap count > 3 min','Invalid readings','Age at report end (min)'],devices.map(dev=>{const rs=readings.filter(r=>r.device_id===dev.id).sort((a,b)=>a.received_at.localeCompare(b.received_at));const last=rs.at(-1)?.received_at;const cutoff=end===today()?Date.now():Date.parse(stamp(shift(end,1)));return [dev.name,rs.length,last,rs.filter((r,i)=>i&&Date.parse(r.received_at)-Date.parse(rs[i-1].received_at)>180000).length,rs.filter(r=>num(r.temperature)===null||num(r.humidity)===null||num(r.temperature)<-40||num(r.temperature)>80||num(r.humidity)<0||num(r.humidity)>100).length,last?Math.max(0,(cutoff-Date.parse(last))/60000):null]}),`${sim?'Simulated':'Physical'} readings only. Gaps are observed intervals, not proven outages; DHT22 nominal range checks are not calibration. No historical flock exposure inferred.`)
+
   // Include an alert summary without inferring resolution time from mutable updated_at.
   s['Alert history'].metrics.push(m('Acknowledged',alerts.filter(r=>r.status==='Acknowledged').length))
 
@@ -607,16 +702,8 @@ function SelectField({ label, value, onChange, options }) {
 }
 
 function ReportList({ report, onSelect }) {
-  return (
-    <aside className="report-list">
-      <span>REPORT TYPE</span>
-      {REPORT_NAMES.map(n => (
-        <button key={n} className={report === n ? 'selected' : ''} onClick={() => onSelect(n)}>
-          {n}<span>→</span>
-        </button>
-      ))}
-    </aside>
-  )
+  const groups=[['Overview', ['Farm overview','Comprehensive farm report']],['Production',REPORT_NAMES.slice(1,8)],['Monitoring',REPORT_NAMES.slice(8,13)],['Performance',REPORT_NAMES.slice(14,22)],['Decision support',REPORT_NAMES.slice(22)]]
+  return <aside className="report-list bw-report-nav">{groups.map(([title,names])=><div key={title}><span className="bw-nav-label">{title}</span>{names.map(n=><button key={n} className={report===n?'selected':''} aria-current={report===n?'page':undefined} onClick={()=>onSelect(n)}>{n}<span>→</span></button>)}</div>)}</aside>
 }
 
 function ReportSection({ section }) {
@@ -717,6 +804,11 @@ export function Reports({ farmId, farm, farms = [], onFarmChange } = {}) {
   const [source, setSource] = useState('ledger')
   const [sim, setSim] = useState(false)
   const [revision, setRevision] = useState(0)
+  const [target,setTarget]=useState('2.5')
+  const [programme,setProgramme]=useState('')
+  useEffect(()=>setProgramme(''),[flock])
+  const [waterRatio,setWaterRatio]=useState('')
+  const [finance,setFinance]=useState({sold:'',price:'',chicks:'',feed:'',other:''})
 
   const end = period === 'Custom range' ? to : today()
   const start =
@@ -730,7 +822,7 @@ export function Reports({ farmId, farm, farms = [], onFarmChange } = {}) {
   const { loaded, error, setError } = useReportsData(id, start, end, valid, revision)
 
   useEffect(() => { setLocal('') }, [farmId, farm?.id])
-  useEffect(() => { setFlock(''); setHouse(''); setPen('') }, [id])
+  useEffect(() => { setFlock(''); setHouse(''); setPen(''); setProgramme(''); setFinance({sold:'',price:'',chicks:'',feed:'',other:''}) }, [id])
 
   useEffect(() => {
     let live = true
@@ -742,17 +834,17 @@ export function Reports({ farmId, farm, farms = [], onFarmChange } = {}) {
     return () => { live = false }
   }, [])
 
-  const ready = Boolean(loaded)
+  const ready = Boolean(loaded && valid && id)
   const d = loaded?.data || {}
   const errors = loaded?.errors || {}
   const list = k => d[k] || []
   const partial = Object.keys(errors).length > 0
 
-  const filters = { flock, house, pen, source, sim, start, end }
+  const filters = { flock, house, pen, source, sim, start, end, target, programme, waterRatio, finance }
 
   const sections = useMemo(
-    () => buildSections({ report, loaded, filters }),
-    [report, loaded, flock, house, pen, source, sim, start, end]
+    () => valid ? buildSections({ report, loaded, filters }) : [],
+    [report, loaded, flock, house, pen, source, sim, start, end, target, programme, waterRatio, finance, valid]
   )
 
   const farmName = available.find(f => f.id === id) || farms.find(f => f.id === id) || farm
@@ -814,7 +906,7 @@ export function Reports({ farmId, farm, farms = [], onFarmChange } = {}) {
       <ScreenHeader
         kicker="REPORTING"
         title="Reports"
-        description="Review, compare and export recorded farm performance."
+        description="Production performance, statistical screening and farm planning — all in one reporting workspace."
         action={{ label: 'Refresh', icon: RefreshCw, onClick: () => setRevision(x => x + 1) }}
       />
 
@@ -834,6 +926,11 @@ export function Reports({ farmId, farm, farms = [], onFarmChange } = {}) {
         <SelectField label="Sensor data" value={String(sim)} onChange={v => setSim(v === 'true')} options={SENSOR_OPTIONS} />
       </FilterBar>
 
+      {['Growth forecast','Feed and water planning','Batch profitability','Comprehensive farm report'].includes(report) && <div className="bw-plan-controls">
+        {(report==='Growth forecast'||report==='Comprehensive farm report')&&<label>Target market weight (kg)<input type="number" min="0.01" step="0.1" value={target} onChange={e=>setTarget(e.target.value)}/></label>}
+        {(report==='Feed and water planning'||report==='Comprehensive farm report')&&<><SelectField label="Confirm feeding programme" value={programme} onChange={setProgramme} options={ [['','Not confirmed'],['layer','Commercial layer mash'],['pellet','Commercial broiler pellets'],['mash','Commercial broiler mash'],['dual','Improved meat birds']] }/><label>Scenario water ratio (L/kg)<input type="number" min="0" step="0.1" value={waterRatio} onChange={e=>setWaterRatio(e.target.value)}/></label></>}
+        {(report==='Batch profitability'||report==='Comprehensive farm report')&&Object.entries({sold:'Birds sold',price:'Price per bird (UGX)',chicks:'Chick costs (UGX)',feed:'Feed costs (UGX)',other:'Other costs (UGX)'}).map(([k,label])=><label key={k}>{label}<input type="number" min="0" step={k==='sold'?1:'any'} value={finance[k]} onChange={e=>setFinance(v=>({...v,[k]:e.target.value}))}/></label>)}
+      </div>}
       {error && <p role="alert">{error}</p>}
       {!valid && <p role="alert">Choose a valid period of at most 366 days, ending today or earlier.</p>}
       {!id && <p>No accessible farm selected.</p>}
