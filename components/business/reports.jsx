@@ -21,6 +21,15 @@ const REPORT_NAMES = [
   'MAAIF reference assessment',
   'Data quality',
   'Comprehensive farm report',
+  'Broiler performance',
+  'Layer performance',
+  'Nutritional efficiency',
+  'Growth and uniformity',
+  'Population performance',
+  'Environmental statistics',
+  'Comparative performance',
+  'Calculation eligibility',
+
 ]
 
 const SOURCE_SPECS = {
@@ -209,6 +218,7 @@ function useReportsData(id, start, end, valid, revision) {
     if (!id || !valid) return
     let live = true
     const db = createClient()
+    setError('')
 
     loadSources(db, id, start, end)
       .then(result => { if (live) setLoaded({ key, ...result }) })
@@ -516,8 +526,71 @@ function buildSections({ report, loaded, filters }) {
     'Source counts are farm-wide, except period-limited queries. Expected historical pen-days are not reconstructed; missing data is not zero.'
   )
 
+
+  // Performance calculations are report-local and never combine consumption sources.
+  const whole = !house && !pen
+  const daysBetween = (a,b) => (Date.parse(b)-Date.parse(a))/86400000
+  const strictSum = (rs,k) => rs.length && rs.every(r => num(r[k]) !== null && num(r[k]) >= 0) ? sum(rs,k) : null
+  const unique = (rs,k) => new Set(rs.map(k)).size === rs.length
+    const perf = flocks.map(f => {
+    const b = batch(f), ws = weights.filter(r=>r.flock_id===f.id), cs = cons.filter(r=>r.flock_id===f.id)
+    const es = eggs.filter(r=>r.flock_id===f.id), ev = events.filter(r=>r.flock_id===f.id)
+    const ps = placements.filter(r=>r.flock_id===f.id && Number(r.bird_count)>0)
+    const n = num(f.current_count), category = String(b?.category || '').toLowerCase()
+    const broiler = /broiler|meat/.test(category), layer = /layer/.test(category)
+    const reasons = []
+    // Current population is only a valid historical denominator for a closed, reconciled flock.
+    const siblings = list('flocks').filter(x=>x.batch_id===f.batch_id)
+    const closed = end === today() && whole && !f.archived_at && !errors.events && !errors.placements && !errors.batches && !errors.flocks && siblings.length===1 && n>0 && n===num(b?.initial_count) && sum(ps,'bird_count')===n && b?.arrival_date && b.arrival_date<=start && ev.length===0
+    const coverage = (rs,a,z,dateKey,ledger=false) => {
+      const duration=daysBetween(a,z)+1
+      return Boolean(closed && ps.length && duration>0 && unique(rs,r=>`${r.pen_id}:${r[dateKey]}`) && rs.length===duration*ps.length && rs.every(r=>ps.some(p=>p.pen_id===r.pen_id) && r[dateKey]>=a && r[dateKey]<=z && (!ledger || (num(r.observation_hours)===24 && num(r.population_observed)===num(ps.find(p=>p.pen_id===r.pen_id)?.bird_count)))))
+    }
+    const dated = [...new Set(ws.map(r=>r.weighed_on))].sort()
+    const weightAt = date => {
+      const rs=ws.filter(r=>r.weighed_on===date)
+      if(rs.length!==1 || !rs.every(r=>num(r.sample_size)>0 && num(r.net_weight_kg)>0)) return null
+      const r=rs[0]
+      // A single pen can represent the flock only if all birds occupy that pen.
+      if(!whole || (r.pen_id && !(ps.length===1 && ps[0].pen_id===r.pen_id))) return null
+      return {mean:ratio(num(r.net_weight_kg),num(r.sample_size)), sample:num(r.sample_size), full:r.method==='Full-flock total' && num(r.sample_size)===n}
+    }
+    const a=dated[0], z=dated.at(-1), w0=weightAt(a), w1=weightAt(z), elapsed=daysBetween(a,z)
+    const interval=cs.filter(r=>r.record_date>a && r.record_date<=z)
+    const gain=w0 && w1 && elapsed>0 ? w1.mean-w0.mean : null
+    const adg=gain!==null ? gain*1000/elapsed : null
+    const complete=coverage(interval, a ? shift(a,1):start,z||end,'record_date',source==='ledger') && !errors[source]
+    const intervalFeed=strictSum(interval,'feed_consumed_kg')
+    const fcr=closed && complete && gain>0 && intervalFeed>0 && w0.sample<=n && w1.sample<=n ? intervalFeed/(gain*n):null
+    if(!closed) reasons.push('Closed flock population not established')
+    if(!w0 || !w1 || !(elapsed>0)) reasons.push('Need two comparable whole-flock or single-pen weights')
+    if(!complete) reasons.push('Incomplete or overlapping daily consumption coverage')
+    if(gain!==null && gain<=0) reasons.push('Non-positive weight gain')
+    const totalFeed=strictSum(cs,'feed_consumed_kg'), totalWater=strictSum(cs,'water_consumed_l')
+    const fullCons=coverage(cs,start,end,'record_date',source==='ledger') && !errors[source]
+    const eggTotal=strictSum(es,'eggs_collected'), damage=strictSum(es,'damaged_eggs')
+    const eggCoverage=coverage(es,start,end,'collection_date') && !errors.eggs && es.every(r=>num(r.birds_observed)===num(ps.find(p=>p.pen_id===r.pen_id)?.bird_count))
+    const birdDays=closed ? n*(daysBetween(start,end)+1):null
+    const observedDays=unique(es,r=>`${r.pen_id}:${r.collection_date}`) ? strictSum(es,'birds_observed'):null
+    const observedRate=ratio(eggTotal,observedDays,100)
+    const deadCount=errors.events?null:ev.filter(r=>r.event_type==='mortality').reduce((t,r)=>t+Number(r.bird_count),0)
+    const removals=errors.events?null:ev.filter(r=>['sale','culling','removal'].includes(r.event_type)).reduce((t,r)=>t+Number(r.bird_count),0)
+    return {f,b,broiler,layer,n,closed,a,z,w0,w1,gain,adg,fcr,intervalFeed,elapsed,totalFeed,totalWater,fullCons,birdDays,eggTotal,damage,eggCoverage,observedRate,deadCount,removals,reasons}
+  })
+  const psection=(name,heads,rows,note,metrics=[])=>{s[name]=makeSection(name,heads,rows,metrics,note)}
+  psection('Broiler performance',['Flock','Weight interval','Start kg/bird','End kg/bird','Gain kg/bird','ADG g/day','Interval feed kg','Estimated FCR','EPEF'],perf.filter(p=>p.broiler).map(p=>[p.f.name,p.a&&p.z?`${p.a} to ${p.z}`:null,p.w0?.mean,p.w1?.mean,p.gain,p.adg,p.intervalFeed,p.fcr,null]),'FCR = interval feed / estimated biomass gain. Feed dates exclude starting weigh day and include ending weigh day; assumes end-of-day weights. Sample-based estimates only. EPEF withheld: requires validated cumulative cycle FCR, age and livability. Select whole flock scope.')
+  psection('Layer performance',['Flock','Eggs','Damaged %','Eggs per 100 observed bird-days','Feed kg/dozen','Hen-day %','Hen-housed %'],perf.filter(p=>p.layer).map(p=>[p.f.name,p.eggTotal,ratio(p.damage,p.eggTotal,100),p.observedRate,p.fullCons&&p.eggCoverage?ratio(p.totalFeed,p.eggTotal,12):null,null,null]),'Egg register only. Observed birds are not confirmed laying hens; hen-day and hen-housed rates are withheld until hen-specific denominators are available. Feed per dozen requires matching complete coverage.')
+  psection('Nutritional efficiency',['Flock','Feed kg','Water L','Recorded water/feed L/kg','Feed g/bird/day','Water ml/bird/day'],perf.map(p=>[p.f.name,p.totalFeed,p.totalWater,ratio(p.totalWater,p.totalFeed),p.fullCons?ratio(p.totalFeed,p.birdDays,1000):null,p.fullCons?ratio(p.totalWater,p.birdDays,1000):null]),'One selected consumption source only. Per-bird daily rates require complete coverage and a reconciled closed flock. Recorded ratios are not proof of full-period intake.')
+  psection('Growth and uniformity',['Date','Flock','Sample mean kg','Individual count','Uniformity ±10%','CV %','Stored target kg','Deviation %'],weights.map(r=>{const xs=Array.isArray(r.individual_weights_kg)?r.individual_weights_kg.map(num):[];const ok=xs.length>=2&&xs.length===num(r.sample_size)&&xs.every(x=>x>0);const mu=ok?xs.reduce((a,b)=>a+b,0)/xs.length:null;return [r.weighed_on,fl(r.flock_id),ratio(num(r.net_weight_kg),num(r.sample_size)),ok?xs.length:null,ok?100*xs.filter(x=>Math.abs(x-mu)<=mu*.1+1e-10).length/xs.length:null,ok?100*Math.sqrt(xs.reduce((t,x)=>t+(x-mu)**2,0)/(xs.length-1))/mu:null,r.weight_assessment?.target_weight_kg,r.weight_assessment?.deviation_pct]}),'Uniformity is the percentage within ±10% of sample mean; CV uses sample standard deviation. Individual weights required. MAAIF values are stored assessments, not newly inferred targets.')
+  psection('Population performance',['Flock','Current whole-flock birds','Period deaths','Period removals','Closed flock verified','Period mortality %','Livability %'],perf.map(p=>[p.f.name,p.n,p.deadCount,p.removals,p.closed?'Yes':'Not established',p.closed?0:null,p.closed?100:null]),'Only closed flocks with unchanged reconciled population qualify for rates here. Historical opening/closing counts and movement-adjusted mortality are withheld where not established. Current counts are snapshots.')
+  psection('Environmental statistics',['Device','Readings','Min °C','Mean °C','Max °C','Min RH %','Mean RH %','Max RH %'],devices.map(dev=>{const rs=readings.filter(r=>r.device_id===dev.id);const stats=k=>{const xs=rs.map(r=>num(r[k])).filter(x=>x!==null);return xs.length?[xs.reduce((a,b)=>Math.min(a,b)),xs.reduce((a,b)=>a+b,0)/xs.length,xs.reduce((a,b)=>Math.max(a,b))]:[null,null,null]};return [dev.name,rs.length,...stats('temperature'),...stats('humidity')]}),`${sim?'Simulated':'Physical'} readings only. Sample means are not time-weighted. Age-specific excursions require validated exposure and thresholds.`)
+  psection('Comparative performance',['Flock','Category','Estimated FCR','ADG g/day','Eggs per 100 observed bird-days','Water/feed L/kg'],perf.map(p=>[p.f.name,p.b?.category,p.broiler?p.fcr:null,p.adg,p.layer?p.observedRate:null,ratio(p.totalWater,p.totalFeed)]),'Compare only like categories, ages, measurement intervals and coverage. No automatic ranking.')
+  psection('Calculation eligibility',['Flock','FCR eligibility','Consumption coverage','Egg coverage','Notes'],perf.map(p=>[p.f.name,p.broiler?(p.fcr===null?'Unavailable':'Estimated'):'Not applicable',p.fullCons?'Complete under closed-flock assumptions':'Not established',p.eggCoverage?'Complete under closed-flock assumptions':'Not established',p.reasons.join('; ')||'Check measurement timing and sample representativeness']),'A dash means unavailable, not zero. No values are invented. Source errors disable export as before.')
+  // Include an alert summary without inferring resolution time from mutable updated_at.
+  s['Alert history'].metrics.push(m('Acknowledged',alerts.filter(r=>r.status==='Acknowledged').length))
+
   if (report === REPORT_NAMES[13]) {
-    return REPORT_NAMES.slice(0, -1).map(n => s[n])
+    return REPORT_NAMES.filter(n => n !== 'Comprehensive farm report').map(n => s[n])
   }
   return [s[report]]
 }
