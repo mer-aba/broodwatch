@@ -116,7 +116,7 @@ const REPORT_STYLES = `
 `
 
 const today = () =>
-  new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Kampala', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
+  new Date(Date.now() + 3 * 3600000).toISOString().slice(0, 10)
 
 const shift = (start, days) => {
   const d = new Date(start + 'T12:00:00Z')
@@ -180,7 +180,7 @@ function exportCsv(sections, meta) {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-async function loadSources(db, farmId, start, end) {
+async function loadSources(db, farmId, start, end, includeSensors, sim) {
   const data = {}
   const errors = {}
 
@@ -205,17 +205,18 @@ async function loadSources(db, farmId, start, end) {
 
   try {
     data.readings = []
-    for (const dev of data.devices) {
+    if (includeSensors) await Promise.all(data.devices.map(async dev => {
       const rows = await fetchAllPages(() =>
         db
           .from('bw_environment_readings')
           .select('id,device_id,received_at,temperature,humidity,simulated')
           .eq('device_id', dev.id)
+          .eq('simulated', sim)
           .gte('received_at', stamp(start))
           .lt('received_at', stamp(shift(end, 1)))
       )
       data.readings.push(...rows)
-    }
+    }))
   } catch (e) {
     errors.readings = e.message
     data.readings = []
@@ -224,11 +225,11 @@ async function loadSources(db, farmId, start, end) {
   return { data, errors }
 }
 
-function useReportsData(id, start, end, valid, revision) {
+function useReportsData(id, start, end, valid, revision, includeSensors, sim) {
   const [loaded, setLoaded] = useState(null)
   const [error, setError] = useState('')
 
-  const key = [id, start, end, revision].join(':')
+  const key = [id, start, end, revision, includeSensors, includeSensors && sim].join(':')
 
   useEffect(() => {
     if (!id || !valid) return
@@ -236,7 +237,7 @@ function useReportsData(id, start, end, valid, revision) {
     const db = createClient()
     setError('')
 
-    loadSources(db, id, start, end)
+    loadSources(db, id, start, end, includeSensors, sim)
       .then(result => { if (live) setLoaded({ key, ...result }) })
       .catch(e => { if (live) setError(e.message) })
 
@@ -793,6 +794,7 @@ function ReportPreview({ report, meta, sections, ready, partial, onExport, onPri
 
 export function Reports({ farmId, farm, farms = [], onFarmChange } = {}) {
   const [available, setAvailable] = useState([])
+  const [farmError, setFarmError] = useState('')
   const [local, setLocal] = useState('')
   const [report, setReport] = useState(REPORT_NAMES[0])
   const [period, setPeriod] = useState('Last 30 days')
@@ -817,9 +819,11 @@ export function Reports({ farmId, farm, farms = [], onFarmChange } = {}) {
     : shift(end, period === 'Last 7 days' ? -6 : -29)
 
   const valid = Boolean(start && end && start <= end && end <= today() && start >= shift(end, -365))
-  const id = local || farmId || farm?.id || available[0]?.id || farms[0]?.id || ''
+  const requestedId = local || farmId || farm?.id
+  const id = available.length ? (available.some(f=>f.id===requestedId) ? requestedId : available[0].id) : requestedId || farms[0]?.id || ''
+  const includeSensors = ['Environment','Environmental statistics','IoT reliability','Comprehensive farm report','Data quality'].includes(report)
 
-  const { loaded, error, setError } = useReportsData(id, start, end, valid, revision)
+  const { loaded, error, setError } = useReportsData(id, start, end, valid, revision, includeSensors, sim)
 
   useEffect(() => { setLocal('') }, [farmId, farm?.id])
   useEffect(() => { setFlock(''); setHouse(''); setPen(''); setProgramme(''); setFinance({sold:'',price:'',chicks:'',feed:'',other:''}) }, [id])
@@ -830,7 +834,8 @@ export function Reports({ farmId, farm, farms = [], onFarmChange } = {}) {
       .from('farms')
       .select('id,name,district')
       .order('name')
-      .then(r => { if (live && !r.error) setAvailable(r.data || []) })
+      .then(r => { if (!live) return; if(r.error) setFarmError(r.error.message); else {setAvailable(r.data || []); setFarmError('')} })
+      .catch(e=>{if(live)setFarmError(e.message)})
     return () => { live = false }
   }, [])
 
@@ -931,10 +936,12 @@ export function Reports({ farmId, farm, farms = [], onFarmChange } = {}) {
         {(report==='Feed and water planning'||report==='Comprehensive farm report')&&<><SelectField label="Confirm feeding programme" value={programme} onChange={setProgramme} options={ [['','Not confirmed'],['layer','Commercial layer mash'],['pellet','Commercial broiler pellets'],['mash','Commercial broiler mash'],['dual','Improved meat birds']] }/><label>Scenario water ratio (L/kg)<input type="number" min="0" step="0.1" value={waterRatio} onChange={e=>setWaterRatio(e.target.value)}/></label></>}
         {(report==='Batch profitability'||report==='Comprehensive farm report')&&Object.entries({sold:'Birds sold',price:'Price per bird (UGX)',chicks:'Chick costs (UGX)',feed:'Feed costs (UGX)',other:'Other costs (UGX)'}).map(([k,label])=><label key={k}>{label}<input type="number" min="0" step={k==='sold'?1:'any'} value={finance[k]} onChange={e=>setFinance(v=>({...v,[k]:e.target.value}))}/></label>)}
       </div>}
+      {farmError && <p role="alert">Farm lookup: {farmError}</p>}
       {error && <p role="alert">{error}</p>}
+      {ready && !list('flocks').length && <p role="alert">No flocks returned for the selected farm. Check farm selection and account membership, then open Data quality.</p>}
       {!valid && <p role="alert">Choose a valid period of at most 366 days, ending today or earlier.</p>}
       {!id && <p>No accessible farm selected.</p>}
-      {id && valid && !ready && <p>Loading report sources…</p>}
+      {id && valid && !ready && !error && <p>Loading report sources…</p>}
 
       {partial && (
         <div role="alert">
