@@ -67,13 +67,14 @@ async function fetchPaged(db, table, farmId) {
 
 async function fetchMaaifData(farmId) {
   const db = createClient()
-  const [flocks, batches, ledger, weights] = await Promise.all([
+  const [flocks, batches, ledger, weights, pens] = await Promise.all([
     fetchPaged(db, 'flocks', farmId),
     fetchPaged(db, 'batches', farmId),
     fetchPaged(db, 'feed_water_allocations', farmId),
     fetchPaged(db, 'weight_records', farmId),
+    fetchPaged(db, 'pens', farmId),
   ])
-  return { id: farmId, flocks, batches, ledger, weights, at: new Date() }
+  return { id: farmId, flocks, batches, ledger, weights, pens, at: new Date() }
 }
 
 function useMaaifData(farmId) {
@@ -103,103 +104,69 @@ function toneFor(state) {
   return 'slate'
 }
 
-function buildFeedCard(farmId, flock, batch, data, confirmed) {
-  const key = `${farmId}:${flock.id}`
-  const programme = confirmed[key] || ''
-  const source = REFERENCE_SOURCES[programme]
-  const rows = data.ledger
-    .filter(r => r.flock_id === flock.id && r.record_date <= today())
-    .sort((a, b) =>
-      b.record_date.localeCompare(a.record_date) ||
-      String(b.created_at).localeCompare(String(a.created_at)) ||
-      a.id.localeCompare(b.id)
-    )
-  const latest = rows[0]
-  const age = latest && batch.hatch_date ? daysBetween(latest.record_date, batch.hatch_date) : NaN
-  const week = Math.floor(age / 7) + 1
-  const target = programme === 'layer' && week >= 20 && week <= 80
-    ? 95
-    : REFERENCE_TABLES[programme]?.[week - 1]
-
-  const duplicate = latest && rows.filter(x => x.record_date === latest.record_date && x.pen_id === latest.pen_id).length !== 1
-  const valid =
-    latest &&
-    Number(latest.observation_hours) === 24 &&
-    Number(latest.population_observed) > 0 &&
-    !duplicate &&
-    Number.isFinite(age) &&
-    age >= 0 &&
-    target > 0 &&
-    latest.feed_consumed_kg != null
-
-  const actual = valid ? (Number(latest.feed_consumed_kg) * 1000) / Number(latest.population_observed) : null
-  const deviation = valid ? ((actual - target) / target) * 100 : null
-
-  const state = !valid
-    ? 'Insufficient data'
-    : Math.abs(deviation) > FEED_SCREENING_BAND
-      ? 'Needs attention'
-      : 'Within reference range'
-
-  return {
-    id: `${flock.id}-feed`,
-    flock: flock.name,
-    type: 'Calculated comparison',
-    title: 'Feed consumption assessment',
-    state,
-    key,
-    programme,
-    category: batch.category,
-    values: [
-      ['Observation', latest?.record_date || 'None'],
-      ['Pen ID', latest?.pen_id || '—'],
-      ['Age week', Number.isFinite(week) ? week : 'Unknown'],
-      ['Recorded g/bird/day', valid ? fmt(actual) : '—'],
-      ['Reference g/bird/day', target ?? '—'],
-      ['Deviation', valid ? fmt(deviation) + '%' : '—'],
-    ],
-    explanation: valid
-      ? `Latest pen-level 24-hour ledger observation compared with the selected general programme. ±${FEED_SCREENING_BAND}% is a BroodWatch screening band, not a MAAIF tolerance.`
-      : 'Confirm the applicable programme and supply a hatch date, one 24-hour allocation per pen/day and a recorded population. No current flock count is substituted.',
-    action: 'Check feed access, measurement accuracy and programme suitability before changing feed.',
-    source: source || 'Programme not confirmed',
+const WATER = {layer:[[20,30],[40,50],[50,60],[60,70],[70,80],[80,100],[100,120],[120,130],[130,140],[150,160],[160,165],[165,170],[170,175],[175,180],[180,190],[190,195],[195,200],[205,210],[210,220],[220,230]], broiler:[[40,50],[60,80],[100,120],[140,160],[180,200],[210,230]]}
+const WEIGHTS = {layer:[60,120,190,275,360,450,540,630,720,810,900,1000,1095,1180,1265,1350,1425,1475,1500],pellet:[160,435,760,1290,1750],mash:[150,375,705,1140,1600,2000],dual:[134,238,393,540,1200,1300,1850,2000,2400,2500]}
+const num = x => x !== null && x !== undefined && x !== '' && Number.isFinite(Number(x)) ? Number(x) : NaN
+const positive = x => Number.isFinite(num(x)) && num(x)>0
+const ageAt = (date,batch) => batch.hatch_date ? daysBetween(date,batch.hatch_date) : NaN
+const weekAt = (date,batch) => Math.floor(ageAt(date,batch)/7)+1
+function programmeFor(batch) {
+  const p=String(batch.feeding_programme||'').trim().toLowerCase()
+  if(batch.category==='Layer' && ['layer mash','commercial layer mash','commercial layer mash programme'].includes(p)) return 'layer'
+  if(batch.category==='Broiler') {
+    if(['broiler pellets','broiler pellet','commercial broiler pellet'].includes(p)) return 'pellet'
+    if(['broiler mash','commercial broiler mash'].includes(p)) return 'mash'
+    if(['improved dual-purpose meat programme','dual-purpose meat','improved meat birds'].includes(p)) return 'dual'
   }
+  return ''
 }
-
-function buildWeightCard(flock, data) {
-  const latest = data.weights
-    .filter(w => w.flock_id === flock.id && w.weighed_on <= today())
-    .sort((a, b) =>
-      b.weighed_on.localeCompare(a.weighed_on) ||
-      String(b.created_at).localeCompare(String(a.created_at))
-    )[0]
-
-  const assessment = latest?.weight_assessment
-  const valid = assessment?.assessment_source === 'server' && VALID_WEIGHT_STATUSES.includes(assessment.status)
-
-  const state = !valid
-    ? 'Insufficient data'
-    : WEIGHT_REVIEW_STATUSES.includes(assessment.status)
-      ? 'Needs attention'
-      : 'Within reference range'
-
-  return {
-    id: `${flock.id}-weight`,
-    flock: flock.name,
-    type: 'Calculated comparison',
-    title: 'Growth assessment',
-    state,
-    values: [
-      ['Weighed on', latest?.weighed_on || '—'],
-      ['Observed kg', assessment?.observed_mean_kg ?? '—'],
-      ['Target kg', assessment?.target_weight_kg ?? '—'],
-    ],
-    explanation: assessment?.breed_note || 'No recognised server assessment for the latest weighing.',
-    action: assessment?.recommendation || 'Record a representative weight sample and verify its feeding programme.',
-    source: assessment?.reference_table || 'Weight assessment unavailable',
-  }
+function reference(programme,week,metric) {
+  if(!Number.isInteger(week)||week<1) return null
+  if(metric==='weight') return WEIGHTS[programme]?.[week-1] ?? null
+  if(programme==='layer' && week>=20 && week<=80) return metric==='water' ? [220,230] : 95
+  if(metric==='water') return (programme==='layer'?WATER.layer: ['pellet','mash'].includes(programme)?WATER.broiler:[])?.[week-1] ?? null
+  return REFERENCE_TABLES[programme]?.[week-1] ?? null
 }
-
+function assessRow(row,batch,programme,metric) {
+  const week=weekAt(row.record_date,batch), target=reference(programme,week,metric)
+  const amount=num(row[metric==='feed'?'feed_consumed_kg':'water_consumed_l']), n=num(row.population_observed)
+  if(num(row.observation_hours)!==24 || !Number.isInteger(n)||n<=0||!Number.isFinite(amount)||amount<0||target===null) return null
+  const actual=amount*1000/n
+  const deviation=metric==='feed'?(actual-target)/target*100:null
+  const status=metric==='feed'?(Math.abs(deviation)>10?'Needs attention':'Within reference range'):(actual<target[0]||actual>target[1]?'Needs attention':'Within reference range')
+  return {actual,target,deviation,status,n,amount,week,date:row.record_date,pen:row.pen_id}
+}
+function buildConsumptionCards(farmId,flock,batch,data,confirmed,metric) {
+  const key=`${farmId}:${flock.id}`, programme=confirmed[key] ?? programmeFor(batch)
+  const rows=data.ledger.filter(r=>r.flock_id===flock.id&&r.record_date<=today())
+  const pens=[...new Set(rows.map(r=>r.pen_id))]
+  const scope=pens.length?pens:[null]
+  return scope.map((pen,i)=>{
+    const history=rows.filter(r=>r.pen_id===pen).sort((a,b)=>b.record_date.localeCompare(a.record_date))
+    const latest=history[0], unique=r=>history.filter(x=>x.record_date===r.record_date).length===1
+    const result=latest&&unique(latest)?assessRow(latest,batch,programme,metric):null
+    const recent=history.filter(r=>daysBetween(today(),r.record_date)<=6&&unique(r)).map(r=>assessRow(r,batch,programme,metric)).filter(Boolean)
+    const stale=latest&&daysBetween(today(),latest.record_date)>1
+    const state=!result||stale?'Insufficient data':result.status
+    const low=result&&(metric==='feed'?result.deviation< -10:result.actual<result.target[0])
+    const action=!result?'Confirm programme, hatch date, recorded population and one complete 24-hour ledger entry per pen/day.':stale?'Record a current observation before acting on this historical comparison.':state==='Within reference range'?'Continue monitoring; a reference match does not rule out illness.':low?'Check access to feeders and drinkers, supply interruptions, heat stress and signs of illness. Verify measurements and consult a poultry professional if persistent.':'Check spillage, leaks, measurement accuracy and environmental conditions before changing supply.'
+    const unit=metric==='feed'?'g':'mL', totalUnit=metric==='feed'?'kg':'L'
+    return {id:`${flock.id}-${metric}-${i}`,flock:flock.name,type:'Calculated comparison',title:metric==='feed'?'Feed consumption assessment':'Water consumption assessment',state,key,programme,category:batch.category,values:[['Pen',data.pens.find(p=>p.id===pen)?.name||pen||'No observation'],['Observation',latest?.record_date||'—'],['Age week',result?.week??'—'],['Observed birds',result?.n??'—'],[`Actual ${unit}/bird/day`,result?fmt(result.actual):'—'],[`Reference ${unit}/bird/day`,result?(Array.isArray(result.target)?result.target.join('–'):result.target):'—'],['Actual total',result?`${fmt(result.amount)} ${totalUnit}`:'—'],['Reference total',result?`${Array.isArray(result.target)?result.target.map(t=>fmt(t*result.n/1000)).join('–'):fmt(result.target*result.n/1000)} ${totalUnit}`:'—'],['Deviation',result?.deviation!=null?fmt(result.deviation)+'%':'—'],['Valid days (last 7)',recent.length],['Days outside band',recent.filter(r=>r.status==='Needs attention').length],['Mean per bird (valid days)',recent.length?fmt(recent.reduce((a,r)=>a+r.actual,0)/recent.length)+' '+unit:'—']],explanation:`Pen-level comparison only. ${stale?'Latest observation is older than yesterday. ':''}${metric==='feed'?'±10% is a BroodWatch screening band, not a MAAIF tolerance.':'Water ranges are general references; temperature and bird condition affect demand.'} Historical days are evaluated at their own age.`,action,source:metric==='water'?(programme==='layer'?'Table 26, p. 62':['pellet','mash'].includes(programme)?'Table 31, p. 69':'No applicable water reference'):REFERENCE_SOURCES[programme]||'Programme not confirmed'}
+  })
+}
+function buildWeightCard(flock,batch,data,programme) {
+  const latest=data.weights.filter(w=>w.flock_id===flock.id&&w.weighed_on<=today()).sort((a,b)=>b.weighed_on.localeCompare(a.weighed_on)||String(b.created_at).localeCompare(String(a.created_at)))[0]
+  const age=latest?ageAt(latest.weighed_on,batch):NaN, week=Math.floor(age/7), target=reference(programme,week,'weight'), n=num(latest?.sample_size), net=num(latest?.net_weight_kg), pop=num(latest?.population_at_weighing)
+  const valid=target!==null&&Number.isInteger(n)&&n>0&&positive(net)&&Number.isInteger(pop)&&pop>=n&&n>=Math.ceil(pop*.1)&&age%7===0
+  const actual=valid?net/n:null, deviation=valid?(actual-target/1000)/(target/1000)*100:null
+  const state=!valid?'Insufficient data':Math.abs(deviation)>10?'Needs attention':'Within reference range'
+  return {id:`${flock.id}-weight`,flock:flock.name,type:'Calculated comparison',title:'Growth assessment',state,values:[['Weighed on',latest?.weighed_on||'—'],['Completed weeks',Number.isFinite(week)?week:'—'],['Sample birds',latest?.sample_size??'—'],['Population at weighing',latest?.population_at_weighing??'—'],['Observed mean kg',positive(net)&&positive(n)?(net/n).toFixed(3):'—'],['Target kg',target===null?'—':(target/1000).toFixed(3)],['Deviation',valid?fmt(deviation)+'%':'—']],explanation:'Recomputed from recorded net weight and sample size. Comparison requires an exact end-of-week observation and a sample of at least 10% of recorded population (BroodWatch screening rule). Latest sample only, not a whole-flock estimate.',action:!valid?'Check programme, age, sample coverage and weigh at the end of a reference week.':state==='Needs attention'?'Repeat representative weighing and investigate feed access, water and health.':'Continue representative weighing.',source:REFERENCE_SOURCES[programme]||'Programme not confirmed'}
+}
+function buildPlan(farmId,flock,batch,confirmed) {
+ const key=`${farmId}:${flock.id}`,programme=confirmed[key]??programmeFor(batch),week=weekAt(today(),batch),n=num(flock.current_count),feed=reference(programme,week,'feed'),water=reference(programme,week,'water')
+ const next=Array.from({length:7},(_,i)=>{const d=new Date(Date.parse(today())+i*86400000).toISOString().slice(0,10);return reference(programme,weekAt(d,batch),'feed')})
+ return {id:`${flock.id}-plan`,flock:flock.name,type:'MAAIF reference',title:'Daily requirements and seven-day plan',state:'Not applicable',key,programme,category:batch.category,values:[['Live birds',n],['Age week',Number.isFinite(week)?week:'—'],['Feed today',feed&&positive(n)?fmt(feed*n/1000)+' kg':'—'],['Water today',water&&positive(n)?water.map(x=>fmt(x*n/1000)).join('–')+' L':'—'],['Next 7 days feed',next.every(x=>x!==null)&&positive(n)?fmt(next.reduce((a,b)=>a+b,0)*n/1000)+' kg':'—']],explanation:'Planning estimate using current population held constant, with age-specific targets for each future day. No extrapolation outside published reference weeks.',action:'Use as a planning reference, not a prescription. Confirm feed programme and actual flock needs.',source:REFERENCE_SOURCES[programme]||'Programme not confirmed'}
+}
 const REFERENCE_CARD = {
   id: 'reference',
   flock: 'All flocks',
@@ -233,9 +200,9 @@ function ReferenceBanner() {
       <span><BookOpen size={17} /></span>
       <div>
         <strong>Manual guidance is flock-specific.</strong>
-        <p>Confirm the applicable programme. Selection is temporary and does not change your flock settings.</p>
+        <p>Saved programmes are recognised automatically when unambiguous. Temporary overrides do not change flock settings.</p>
       </div>
-      <StatePill tone="blue">Verified references</StatePill>
+      <StatePill tone="blue">MAAIF 2019 references</StatePill>
     </div>
   )
 }
@@ -306,6 +273,8 @@ function AdvisoryCard({ card, confirmed, onConfirmProgramme }) {
 
 export function MAAIFRecommendations({ farmId, farm, farms = [], onFarmChange }) {
   const [available, setAvailable] = useState([])
+  const [farmError, setFarmError] = useState('')
+  const [farmLoading, setFarmLoading] = useState(true)
   const [local, setLocal] = useState('')
   const [flock, setFlock] = useState('')
   const [filter, setFilter] = useState('All recommendations')
@@ -323,7 +292,7 @@ export function MAAIFRecommendations({ farmId, farm, farms = [], onFarmChange })
       .from('farms')
       .select('id,name')
       .order('name')
-      .then(r => { if (active && !r.error) setAvailable(r.data || []) })
+      .then(r => { if (active) { if(r.error) setFarmError(r.error.message); else setAvailable(r.data || []); setFarmLoading(false) } }, e => { if(active) {setFarmError(e.message);setFarmLoading(false)} })
     return () => { active = false }
   }, [])
 
@@ -336,8 +305,10 @@ export function MAAIFRecommendations({ farmId, farm, farms = [], onFarmChange })
 
     for (const f of activeFlocks.filter(f => !flock || f.id === flock)) {
       const batch = data.batches.find(b => b.id === f.batch_id) || {}
-      out.push(buildFeedCard(id, f, batch, data, confirmed))
-      out.push(buildWeightCard(f, data))
+      out.push(buildPlan(id, f, batch, confirmed))
+      out.push(...buildConsumptionCards(id, f, batch, data, confirmed, 'feed'))
+      out.push(...buildConsumptionCards(id, f, batch, data, confirmed, 'water'))
+      out.push(buildWeightCard(f, batch, data, confirmed[`${id}:${f.id}`] ?? programmeFor(batch)))
     }
 
     out.push(REFERENCE_CARD)
@@ -395,7 +366,9 @@ export function MAAIFRecommendations({ farmId, farm, farms = [], onFarmChange })
 
       {error && <p role="alert">{error}</p>}
       {!ready && id && !error && <p>Loading farm observations…</p>}
-      {!id && <p>Select or create a farm.</p>}
+      {farmError && <p role="alert">Farm lookup: {farmError}</p>}
+      {!id && !farmError && <p>{farmLoading?'Loading farms…':'Select or create a farm.'}</p>}
+      {ready && !activeFlocks.length && <p>No active flocks found.</p>}
 
       <AdvisoryOverview ready={ready} visible={visible} />
 
